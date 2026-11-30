@@ -1,0 +1,26 @@
+services:
+  repoguard:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    volumes:
+      - repoguard-data:/app/.repoguard
+      - ${REPOGUARD_HOST_REPO:?Set REPOGUARD_HOST_REPO to the local repository path}:/workspace:ro
+    environment:
+      REPOGUARD_PORT: "8000"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      REPOGUARD_MAX_RISK_SCORE: ${REPOGUARD_MAX_RISK_SCORE:-54}
+      REPOGUARD_REQUIRE_TESTS: ${REPOGUARD_REQUIRE_TESTS:-0}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  repoguard-data:

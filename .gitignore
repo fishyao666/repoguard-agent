@@ -1,0 +1,16 @@
+.venv/
+.cache/
+tmp/
+installers/
+docker-desktop/
+docker-data/
+.repoguard/
+.env
+.env.*.local
+__pycache__/
+*.py[cod]
+.pytest_cache/
+logs/
+*.log
+*.db
+*.sqlite*

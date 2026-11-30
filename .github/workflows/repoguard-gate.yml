@@ -1,0 +1,39 @@
+name: RepoGuard change risk gate
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  repoguard:
+    name: RepoGuard / change-risk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - uses: actions/setup-node@v4
+        if: hashFiles('package-lock.json') != ''
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install project TypeScript toolchain without lifecycle scripts
+        if: hashFiles('package-lock.json') != ''
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Fetch target branch
+        run: git fetch origin "${{ github.base_ref }}"
+      - name: Analyze diff and run tests in the hosted runner
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          REPOGUARD_MAX_RISK_SCORE: "54"
+          REPOGUARD_REQUIRE_TESTS: "1"
+          REPOGUARD_MIN_TEST_PASS_PERCENT: "85"
+        run: python server.py --analyze . "origin/${{ github.base_ref }}" "${{ github.sha }}" --run-tests
+
+
