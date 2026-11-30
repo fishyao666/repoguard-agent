@@ -1,6 +1,8 @@
 """RepoGuard local analysis API. Standard-library only; run with `python server.py`."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import ast
 import difflib
 import hashlib
@@ -54,6 +56,22 @@ load_local_env()
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def db_session():
+    """事务上下文：退出时提交/回滚并**关闭连接**。
+
+    ``sqlite3.Connection`` 的原生 ``__exit__`` 只提交事务、不关闭连接；直接
+    使用 ``with db() as conn`` 会泄漏文件句柄，在 Windows 上导致 history.sqlite3
+    被长期锁定。本包装同时兼顾事务语义与资源释放。
+    """
+    conn = db()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def db():
@@ -217,20 +235,79 @@ def build_call_graph(repo, files):
     return parsed, symbols_by_name, edges
 
 
+TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+
+
+def typescript_tree_sitter_fallback(repo):
+    """TS/JS 跨文件调用边降级：仅用仓库自带的 Tree-sitter 语法，不要求目标仓库安装 TypeScript。
+
+    当 TypeChecker 工具链不可用时，扫描目标仓库内全部 TS/JS 文件，复用
+    ``build_call_graph`` 的 import 解析，把边转换为与 ``ts_semantic_graph.cjs``
+    一致的 ``file::symbol`` 格式。边标为 ``tree-sitter-syntax``，可信度低于
+    ``typescript-checker``，报告前端可直接区分。
+    """
+    files = []
+    for path in repo.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in TS_EXTS:
+            continue
+        if any(part in {".git", ".venv", "venv", "node_modules", ".repoguard", "dist", "build"} for part in path.parts):
+            continue
+        try:
+            rel = path.resolve().relative_to(repo).as_posix()
+        except ValueError:
+            continue
+        if safe_file(repo, rel):
+            files.append(rel)
+    if not files:
+        return {"status": "not_applicable", "tool": "tree-sitter", "edges": [], "diagnostics": []}
+    _, symbols_by_name, syntax_edges = build_call_graph(repo, files)
+    line_of = {}
+    for full, entries in symbols_by_name.items():
+        for entry in entries:
+            line_of[full] = entry.get("line", 1)
+    edges = []
+    for edge in syntax_edges:
+        source = edge["from"]
+        caller = next((e.get("name", "<module>") for entries in symbols_by_name.values()
+                       for e in entries if e.get("file") == source and e.get("line", 0) <= edge["line"]
+                       and e.get("end_line", 0) >= edge["line"]), "<module>")
+        edges.append({
+            "from": f"{source}::{caller}",
+            "to": edge["to"],
+            "call": edge["call"],
+            "line": edge["line"],
+            "target_line": line_of.get(edge["to"], 1),
+            "confidence": "tree-sitter-syntax",
+        })
+    return {
+        "status": "tree_sitter_fallback", "tool": "tree-sitter",
+        "edges": edges[:500], "diagnostics": [],
+        "files_scanned": len(files),
+        "note": "TypeScript 工具链不可用；使用 Tree-sitter 语法级跨文件边（无类型解析）。",
+    }
+
+
 def typescript_semantics(repo):
     node = shutil.which("node")
     tool = ROOT / "tools" / "ts_semantic_graph.cjs"
-    if not node:
-        return {"status": "toolchain_missing", "tool": "node", "edges": [], "diagnostics": []}
-    try:
-        result = subprocess.run([node, str(tool), str(repo)], cwd=str(repo), capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
-        payload = json.loads(result.stdout or "{}")
-        payload["stderr"] = result.stderr[-4000:]
-        return payload
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "tool": "typescript", "edges": [], "diagnostics": []}
-    except Exception as exc:
-        return {"status": "error", "tool": "typescript", "error": str(exc), "edges": [], "diagnostics": []}
+    fallback = None
+    if node and tool.is_file():
+        try:
+            result = subprocess.run([node, str(tool), str(repo)], cwd=str(repo), capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+            payload = json.loads(result.stdout or "{}")
+            payload["stderr"] = result.stderr[-4000:]
+            if payload.get("status") == "completed":
+                return payload
+            fallback = payload
+        except subprocess.TimeoutExpired:
+            fallback = {"status": "timeout", "tool": "typescript"}
+        except Exception as exc:
+            fallback = {"status": "error", "tool": "typescript", "error": str(exc)}
+    else:
+        fallback = {"status": "toolchain_missing", "tool": "node"}
+    result = typescript_tree_sitter_fallback(repo)
+    result["type_checker_status"] = fallback.get("status")
+    return result
 
 
 def python_typecheck(repo, changed_paths):
@@ -368,7 +445,7 @@ def embedding(text):
 
 
 def persist_index(repo, rels, parsed):
-    with db() as conn:
+    with db_session() as conn:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(repo UNINDEXED, path UNINDEXED, symbol, content, tokenize='unicode61')")
         conn.execute("CREATE TABLE IF NOT EXISTS code_vectors (repo TEXT, path TEXT, symbol TEXT, vector TEXT, PRIMARY KEY(repo,path,symbol))")
         conn.execute("CREATE TABLE IF NOT EXISTS code_index_state (repo TEXT, path TEXT, content_hash TEXT, PRIMARY KEY(repo,path))")
@@ -407,14 +484,19 @@ def persist_index(repo, rels, parsed):
 
 def retrieve(repo, query, limit=12):
     qvec = embedding(query)
-    with db() as conn:
-        rows = conn.execute("SELECT path,symbol,vector FROM code_vectors WHERE repo=?", (str(repo),)).fetchall()
+    with db_session() as conn:
+        try:
+            rows = conn.execute("SELECT path,symbol,vector FROM code_vectors WHERE repo=?", (str(repo),)).fetchall()
+        except sqlite3.OperationalError:
+            return []  # 尚未建立索引时，检索结果为空而不是抛 500
         try:
             words = [w for w in re.findall(r"[A-Za-z_$][\w$]{2,}", query.lower())]
             fts_rows = conn.execute("SELECT path,symbol,bm25(code_fts) AS rank FROM code_fts WHERE repo=? AND code_fts MATCH ? ORDER BY rank LIMIT ?", (str(repo), " OR ".join(words) if words else '""', limit)).fetchall()
         except sqlite3.OperationalError:
             fts_rows = []
-    lexical = {row["path"]: max(0, 1 + row["rank"]) for row in fts_rows}
+    # FTS5 bm25() 返回负值，越相关越接近 0（更负）。原写法 1+rank 会让
+    # 越相关的文档得分越低；这里用 1/(1+|rank|) 保证相关性单调正向。
+    lexical = {row["path"]: 1.0 / (1.0 + abs(row["rank"])) for row in fts_rows}
     results = []
     for row in rows:
         v = json.loads(row["vector"])
@@ -506,8 +588,8 @@ def analyze(repo, base, head, run_tests=False, use_docker=False):
     parsed, symbol_index, call_edges = build_call_graph(repo, changed_python)
     ts_changed = any(Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} for p in changed)
     ts_semantics = typescript_semantics(repo) if ts_changed else {"status": "not_applicable", "edges": [], "diagnostics": []}
-    if ts_semantics.get("status") == "completed":
-        # Compiler-resolved edges replace weaker name-only guesses for TS/JS files.
+    if ts_semantics.get("status") in {"completed", "tree_sitter_fallback"}:
+        # Compiler-resolved or Tree-sitter syntax edges replace weaker name-only guesses for TS/JS files.
         changed_set = set(changed)
         call_edges = [e for e in call_edges if Path(e["from"]).suffix.lower() not in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}]
         call_edges.extend(e for e in ts_semantics.get("edges", []) if e["from"].split("::", 1)[0] in changed_set or e["to"].split("::", 1)[0] in changed_set)
@@ -628,11 +710,11 @@ def analyze(repo, base, head, run_tests=False, use_docker=False):
     test_gate = bool(tests["passed"]) if run_tests else (False if require_tests else None)
     gate_rules = [{"name": f"风险评分 ≤ {max_allowed_risk}", "passed": risk_score <= max_allowed_risk, "evidence": f"当前评分：{risk_score}（{level}）"}, {"name": "测试命令成功" if run_tests else "测试执行要求", "passed": test_gate, "evidence": "未执行测试" if not run_tests else ("测试命令全部通过" if tests["passed"] else "测试命令未通过") }]
     gate = {"passed": all(rule["passed"] is True for rule in gate_rules), "blocked": any(rule["passed"] is False for rule in gate_rules), "rules": gate_rules}
-    return {"id": str(uuid.uuid4()), "created_at": now(), "repo": str(repo), "repo_name": repo.name, "branch": head, "base": base, "head": head_sha, "head_ref": head, "status": "completed", "risk": {"score": risk_score, "level": level}, "gate": gate, "summary": {"changed_files": len(changed), "changed_lines_added": len(added), "changed_lines_deleted": del_count, "dependent_files": len(dependents), "test_files": len(test_candidates), "symbols": len(changed_symbols), "duration_s": round(time.monotonic() - started, 2)}, "files": files, "symbols": changed_symbols[:100], "dependencies": dependents[:100], "call_graph": {"nodes": changed_symbols[:200], "edges": call_edges[:500], "repository_edges": len(all_edges), "typescript_semantics": ts_semantics.get("status"), "python_type_analysis": py_types.get("status"), "runtime_edges": tests.get("runtime_trace", {}).get("edges", [])[:2000]}, "type_analysis": {"typescript": ts_semantics, "python": py_types}, "retrieval": retrieval, "vector_backend": ("local-feature-hash" if EMBED_REMOTE_DISABLED or not os.getenv("OPENAI_API_KEY") else (os.getenv("OPENAI_EMBEDDING_MODEL") or "text-embedding-3-small")), "llm_review": llm, "test_candidates": sorted(test_candidates), "findings": findings, "tests": tests, "diffstat": diffstat, "patch": patch[:30000], "method": "Git diff + Tree-sitter + TypeScript TypeChecker（项目可用时）+ Pyright 项目类型分析 + 语法调用图 + 测试期运行时 profile + FTS/向量检索", "limitations": ["TypeScript 语义调用边要求目标仓库安装 TypeScript；Python 类型诊断由 Pyright 提供。", "静态边无法覆盖未执行的动态派发；运行时边只表示选中测试实际走过的 Python 调用路径。", "运行时 profile 仅在显式执行 Python 测试时启用；未被测试覆盖的路径不会出现。", "优先使用 OPENAI_EMBEDDING_MODEL 生成语义向量；外部向量服务失败时回退到确定性本地特征哈希。", "LLM 判断未被运行时测试证明时标为未验证；模型输出需要人工审查。", "测试运行需显式启用；未使用 Docker 时本地超时进程不能替代容器隔离。"]}
+    return {"id": str(uuid.uuid4()), "created_at": now(), "repo": str(repo), "repo_name": repo.name, "branch": head, "base": base, "head": head_sha, "head_ref": head, "status": "completed", "risk": {"score": risk_score, "level": level}, "gate": gate, "summary": {"changed_files": len(changed), "changed_lines_added": len(added), "changed_lines_deleted": del_count, "dependent_files": len(dependents), "test_files": len(test_candidates), "symbols": len(changed_symbols), "duration_s": round(time.monotonic() - started, 2)}, "files": files, "symbols": changed_symbols[:100], "dependencies": dependents[:100], "call_graph": {"nodes": changed_symbols[:200], "edges": call_edges[:500], "repository_edges": len(all_edges), "typescript_semantics": ts_semantics.get("status"), "python_type_analysis": py_types.get("status"), "runtime_edges": tests.get("runtime_trace", {}).get("edges", [])[:2000]}, "type_analysis": {"typescript": ts_semantics, "python": py_types}, "retrieval": retrieval, "vector_backend": ("local-feature-hash" if EMBED_REMOTE_DISABLED or not os.getenv("OPENAI_API_KEY") else (os.getenv("OPENAI_EMBEDDING_MODEL") or "text-embedding-3-small")), "llm_review": llm, "test_candidates": sorted(test_candidates), "findings": findings, "tests": tests, "diffstat": diffstat, "patch": patch[:30000], "method": "Git diff + Tree-sitter + TypeScript TypeChecker（工具链可用时，否则 Tree-sitter 语法降级）+ Pyright 项目类型分析 + 语法调用图 + 测试期运行时 profile + FTS/向量检索", "limitations": ["TypeScript 跨文件边优先用目标仓库的 TypeChecker；不可用时自动降级为 Tree-sitter 语法边（无类型解析），不要求目标仓库安装 TypeScript。Python 类型诊断由 Pyright 提供。", "静态边无法覆盖未执行的动态派发；运行时边只表示选中测试实际走过的 Python 调用路径。", "运行时 profile 仅在显式执行 Python 测试时启用；未被测试覆盖的路径不会出现。", "优先使用 OPENAI_EMBEDDING_MODEL 生成语义向量；外部向量服务失败时回退到确定性本地特征哈希。", "LLM 判断未被运行时测试证明时标为未验证；模型输出需要人工审查。", "测试运行需显式启用；未使用 Docker 时本地超时进程不能替代容器隔离。"]}
 
 
 def save_report(report):
-    with db() as conn:
+    with db_session() as conn:
         conn.execute("INSERT INTO analyses VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (report["id"], report["created_at"], report["repo"], report["branch"], report["base"], report["head"], report["status"], report["risk"]["level"], json.dumps(report, ensure_ascii=False)))
 
 
@@ -660,14 +742,14 @@ class Handler(SimpleHTTPRequestHandler):
             pyright_bin = ROOT / ".venv" / "Scripts" / "pyright.exe" if os.name == "nt" else ROOT / ".venv" / "bin" / "pyright"
             self.send_json({"llm_configured": bool(os.getenv("OPENAI_API_KEY")), "llm_model": os.getenv("OPENAI_MODEL", "gpt-4.1-mini"), "embedding_model": os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"), "github_status_configured": bool(os.getenv("GITHUB_TOKEN")), "docker_available": shutil.which("docker") is not None, "pyright_available": pyright_bin.exists() or bool(shutil.which("pyright")), "node_available": bool(shutil.which("node")), "typescript_toolchain": "target-project dependency, required for compiler-resolved TS edges", "max_risk_score": int(os.getenv("REPOGUARD_MAX_RISK_SCORE", "54")), "require_tests": os.getenv("REPOGUARD_REQUIRE_TESTS", "0").lower() in {"1", "true", "yes"}, "tree_sitter_languages": sorted(set(LANG_EXT.values()))}); return
         if path == "/api/history":
-            with db() as conn:
+            with db_session() as conn:
                 rows = conn.execute("SELECT id,created_at,repo,branch,base,head,status,risk,report FROM analyses ORDER BY created_at DESC LIMIT 50").fetchall()
             history = []
             for row in rows:
                 item = dict(row); report = json.loads(item.pop("report")); item["summary"] = report.get("summary", {}); item["gate"] = report.get("gate", {}); item["tests"] = report.get("tests", {}); item["risk_score"] = report.get("risk", {}).get("score", 0); history.append(item)
             self.send_json(history); return
         if path == "/api/metrics":
-            with db() as conn:
+            with db_session() as conn:
                 rows = conn.execute("SELECT created_at,risk,report FROM analyses ORDER BY created_at DESC LIMIT 1000").fetchall()
             week = [r for r in rows if r["created_at"][:10] >= datetime.now(timezone.utc).date().isoformat()]
             reports = [json.loads(r["report"]) for r in rows]
@@ -681,7 +763,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"error": "请使用 POST"}, 405); return
         if path.startswith("/api/report/"):
             ident = path.rsplit("/", 1)[-1]
-            with db() as conn:
+            with db_session() as conn:
                 row = conn.execute("SELECT report FROM analyses WHERE id=?", (ident,)).fetchone()
             self.send_json(json.loads(row["report"]) if row else {"error": "报告不存在"}, 200 if row else 404); return
         if path.startswith("/api/job/"):
@@ -724,7 +806,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": result["status"] == "completed", **result}, 200 if result["status"] == "completed" else 503); return
             if path.startswith("/api/report/") and path.endswith("/publish"):
                 ident = path.split("/")[-2]
-                with db() as conn:
+                with db_session() as conn:
                     row = conn.execute("SELECT report FROM analyses WHERE id=?", (ident,)).fetchone()
                 if not row:
                     self.send_json({"error": "报告不存在"}, 404); return

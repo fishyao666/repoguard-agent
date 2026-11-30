@@ -17,16 +17,18 @@ RepoGuard is a local-first tool for analyzing Git changes, tracing affected code
 
 ## Tech Stack
 
-Python, FastAPI, SQLite, Tree-sitter, Pyright, Node.js/TypeScript tooling, and a browser-based JavaScript/CSS interface. Docker is optional for isolated execution.
+Python, FastAPI (with automatic OpenAPI docs), SQLite, Tree-sitter, Pyright, optional Node.js/TypeScript tooling, and a browser-based JavaScript/CSS interface. Docker is optional for isolated execution. `python server.py` remains available as a standard-library-only fallback.
 
 ## System Architecture
 
-`server.py` hosts the local API and analysis orchestration. The browser UI (`index.html`, `app.js`, `styles.css`) submits repository analysis and renders reports. `tools/ts_semantic_graph.cjs` performs TypeScript semantic analysis. Local caches and generated state are excluded from source control.
+`api.py` serves the FastAPI REST API and OpenAPI pages (`/docs`, `/redoc`); `server.py` contains the analysis engine (git diff, Tree-sitter call graph, retrieval, gates, reports) and a stdlib HTTP fallback. The browser UI (`index.html`, `app.js`, `styles.css`) submits repository analysis and renders reports. `tools/ts_semantic_graph.cjs` performs TypeScript TypeChecker analysis when the target repository (or `REPOGUARD_TYPESCRIPT_PATH`) provides a TypeScript toolchain; otherwise analysis automatically falls back to Tree-sitter syntax-level cross-file edges and never requires installing TypeScript in the target project. Local caches and generated state are excluded from source control.
 
 ## Project Structure
 
 ```text
-server.py                 API and analysis orchestration
+api.py                    FastAPI REST API + OpenAPI docs
+server.py                 Analysis engine + stdlib HTTP fallback
+tests/                    pytest suite (core engine + API endpoints)
 app.js, index.html        Browser client
 styles.css                UI styles
 tools/                    Language-analysis helpers
@@ -52,15 +54,27 @@ Copy `.env.example` to `.env`. Configure optional model endpoint settings there.
 
 ## Quick Start
 
-On Windows, start the local service with `./Start-RepoGuard.ps1`. The service is intended for local development; use the startup output for its address.
+Start the FastAPI service (recommended, includes `/docs`):
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+On Windows the bundled `./Start-RepoGuard.ps1` also starts the same service. The stdlib-only fallback remains available with `python server.py`. The service is intended for local development.
 
 ## API Documentation
 
-Implemented routes are defined in `server.py`. The API covers repository analysis, quality gates, reports, and merge-gate workflows. Inspect the running service's OpenAPI page for exact request and response schemas.
+The API covers repository analysis, quality gates, reports, and merge-gate workflows. Interactive OpenAPI docs are served at `/docs` (ReDoc at `/redoc`); the machine-readable schema is at `/openapi.json`. Key routes: `POST /api/analyze` (async job), `GET /api/job/{id}`, `GET /api/report/{id}`, `GET /api/history`, `GET /api/metrics`, `POST /api/search`, `POST /api/repo`, `POST /api/report/{id}/publish`.
 
 ## Testing
 
-There is no root pytest test suite in the current source tree. Validation consists of the local analysis workflows and checks described by the project. A no-tests-collected result is not a passing test suite.
+Run the full pytest suite (engine + API, no external network or credentials needed):
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q
+```
+
+Tests use isolated temporary Git repositories and a temporary SQLite store, so no local analysis history is modified.
 
 ## Limitations
 

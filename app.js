@@ -110,9 +110,29 @@ document.querySelectorAll('.analysis-row').forEach(row => row.addEventListener('
 document.querySelectorAll('.nav').forEach(item => item.addEventListener('click', () => {
   document.querySelectorAll('.nav').forEach(nav => nav.classList.remove('active'));
   item.classList.add('active');
-  if (!item.textContent.includes('变更总览')) notify(`${item.textContent.trim()}目前为演示导航，可通过新建分析运行真实任务`);
+  const label = item.textContent.trim();
+  if (label.includes('仓库')) { modal.classList.add('open'); document.querySelector('#repoPath')?.focus(); return; }
+  if (label.includes('分析任务')) { document.querySelector('.analysis-table')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+  if (label.includes('测试报告')) {
+    const first = document.querySelector('.live-row, .history-row');
+    if (first) first.click(); else notify('还没有报告，请先新建一次分析');
+    return;
+  }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }));
-document.querySelectorAll('.gate-config,.sandbox-card button,.repo-meta .icon-btn,.panel-actions .more-button,.pagination button:not(:disabled),.user-profile,.workspace,.repo-select,.gate-on,.risk-foot b').forEach(el => el.addEventListener('click', () => notify('该配置项目前展示演示状态；真实分析与报告由后端 API 提供')));
+document.querySelectorAll('.gate-config,.sandbox-card button,.repo-meta .icon-btn,.panel-actions .more-button,.pagination button:not(:disabled),.user-profile,.workspace,.repo-select,.gate-on,.risk-foot b').forEach(el => el.addEventListener('click', () => notify('本地 API 提供完整分析能力，接口说明见 /docs')));
+
+async function loadRuntimeConfig() {
+  try {
+    const cfg = await api('/api/config');
+    const card = document.querySelector('.sandbox-card');
+    if (!card) return;
+    const tools = [cfg.docker_available && 'Docker', cfg.pyright_available && 'Pyright', cfg.node_available && 'Node'].filter(Boolean);
+    card.querySelector('.sandbox-top span:last-child').textContent = tools.length ? '本地工具链就绪' : '基础分析可用';
+    const detail = card.querySelector('p');
+    if (detail) detail.innerHTML = `可用工具：${esc(tools.join(' · ') || '无')}<br>TypeScript：${esc(cfg.typescript_toolchain || '')}`;
+  } catch (_) { /* offline preview */ }
+}
 
 async function loadHistory() {
   try {
@@ -169,6 +189,23 @@ async function loadHistory() {
     donut.querySelector('b').textContent = riskTotal;
     const legend = document.querySelector('.legend');
     legend.innerHTML = riskItems.map((item, i) => `<div><i class="dot" style="background:${colors[i]}"></i><span>${esc(item[0])}</span><b>${item[1]}</b></div>`).join('') || '<div class="empty-risk">暂无真实风险记录</div>';
+    // 侧边栏"最近分析"改接真实历史，不再显示硬编码演示记录。
+    const recentButtons = [...document.querySelectorAll('.recent')];
+    if (recentButtons.length) {
+      recentButtons.forEach((button, i) => {
+        const item = items[i];
+        if (!item) { button.hidden = true; return; }
+        button.hidden = false;
+        const riskDot = button.querySelector('.status-dot');
+        if (riskDot) riskDot.className = `status-dot ${item.risk === 'high' ? 'orange' : 'green'}`;
+        const title = button.querySelector('b');
+        const sub = button.querySelector('small');
+        if (title) title.textContent = (item.repo || '').split(/[\\/]/).pop() + ' · ' + (item.branch || '');
+        if (sub) sub.textContent = `${(item.summary?.changed_files || 0)} 个文件 · ${new Date(item.created_at).toLocaleString()}`;
+        button.classList.toggle('selected', i === 0);
+        button.onclick = () => api(`/api/report/${item.id}`).then(showReport).catch(e => notify(e.message));
+      });
+    }
     const repoName = localStorage.getItem('repoguard_repo_path');
     if (repoName) {
       const label = repoName.split(/[\\/]/).pop();
@@ -180,7 +217,7 @@ async function loadHistory() {
     }
   } catch (_) { /* static preview also works when opened without the local server */ }
 }
-api('/api/health').then(() => { document.body.classList.add('api-online'); loadHistory(); }).catch(() => {
+api('/api/health').then(() => { document.body.classList.add('api-online'); loadHistory(); loadRuntimeConfig(); }).catch(() => {
   document.querySelectorAll('.analysis-row').forEach(row => row.remove());
   const head = document.querySelector('.table-head');
   if (head) head.insertAdjacentHTML('afterend', '<div class="empty-state">本地 API 未连接。请按 README 启动 python server.py</div>');

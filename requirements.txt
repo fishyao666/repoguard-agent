@@ -13,3 +13,7 @@ tree-sitter-php
 tree-sitter-swift
 tree-sitter-kotlin
 pyright>=1.1
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+httpx>=0.27,<1
+pytest>=8,<10
